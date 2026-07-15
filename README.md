@@ -35,6 +35,7 @@ Built using Claude Code as the primary AI-assisted development workflow, with Cl
 - [RAG & Vector Layer](#rag--vector-layer)
 - [MCP Server](#mcp-server)
 - [Tableau Dashboard](#tableau-dashboard)
+- [Build Phases](#build-phases)
 - [Build Timeline](#build-timeline)
 - [Setup & Installation](#setup--installation)
 - [Running the Platform](#running-the-platform)
@@ -945,9 +946,31 @@ Connects live to Snowflake with 60-second auto-refresh. Four sheets:
 
 ---
 
+## Build Phases
+
+The project is built in **seven phases (0–6)**, each mapping to a week in the [Build Timeline](#build-timeline). This is the spine of the work — each phase is completed, understood, and verified before the next begins. Phases build strictly on each other: you cannot stream (Phase 3) before data is arriving in Kafka (Phase 2), and you cannot serve or narrate (Phases 4–5) before the medallion layers exist (Phase 3).
+
+| Phase | Focus | Week | Key deliverables | Core concepts learned |
+|---|---|---|---|---|
+| **0** | **Scaffolding** | 1 | Directory structure, placeholder files, all accounts created (Alpaca, Confluent, Databricks Free Edition, Snowflake, Pinecone, Anthropic, OpenAI) | Project layout, the full stack at a glance |
+| **1** | **Infrastructure & IaC** | 1 | `terraform/snowflake.tf` (warehouse + auto-suspend + resource monitor + tables/roles), Confluent Cloud cluster + `market-ticks`/`market-ticks-failed` topics, Databricks Free Edition workspace, `.github/workflows/` (CI + market open/close) | Terraform/HCL, managed Kafka setup, Kafka concepts (topics, partitions, offsets), Snowflake cost controls, CI/CD |
+| **2** | **Ingestion** | 2 | `producer/alpaca_producer.py` (WebSocket → validate → publish to Confluent, reconnect, dead letter), `tests/test_producer.py` | WebSockets, event validation, dead-letter routing, publishing to Kafka |
+| **3** | **Streaming + Delta Lake** *(hardest)* | 3 | `streaming/stream_processor.py` (in Databricks), `streaming/transformations.sql` (streaming VWAP + **batch z-score pass**), `streaming/gold_aggregator.py`, bronze/silver/gold Delta tables | Spark Structured Streaming, tumbling windows, watermarking, why ordered window functions need a batch pass, Delta Lake medallion + merge upsert |
+| **4** | **Warehouse + dbt + Orchestration + Quality** | 4 | `streaming/snowflake_sink.py`, `dbt/` staging + 4 marts, Databricks Workflows (dependency graph), Great Expectations suite → `DATA_QUALITY_LOG` | Micro-batch serving, dbt models/materialization, job orchestration + dependencies, data quality gates |
+| **5** | **AI Components** | 5 | `ai_agent/anomaly_narrator.py`, `ai_agent/tools.py`, `ai_agent/nl_sql_agent.py`, `dashboard/chat_app.py` (Streamlit), `mcp/market_pulse_server.py` | Claude API prompt engineering, LangChain ReAct agent, tool design, MCP protocol |
+| **6** | **Vector/RAG + Tableau + Tests + Polish** | 6 | `vector/embedding_pipeline.py`, `vector/vector_tools.py`, Tableau dashboard (4 sheets), full test suite, demo | Embeddings (OpenAI), Pinecone, RAG design, BI dashboarding, end-to-end testing |
+
+> **Phase-by-phase working agreement.** For each phase: (1) concepts explained first, (2) code shown and walked through in chat, (3) your questions answered until it fully makes sense, (4) only then written to files. Nothing gets built that you don't understand.
+
+**Current status: pre-Phase 0** — planning complete, ready to begin scaffolding.
+
+*(Note: the phase numbers used in [AI-Driven Development](#ai-driven-development) match this table. Data quality is Phase 4; the automated test loop is Phase 6.)*
+
+---
+
 ## Build Timeline
 
-6 weeks at 4-6 hours per day. Hardest week is Week 3 (Spark Structured Streaming).
+6 weeks at 4-6 hours per day. Hardest week is Week 3 (Spark Structured Streaming). Each week corresponds to a phase in [Build Phases](#build-phases).
 
 ### Week 1 — Infrastructure & Environment
 
@@ -1218,8 +1241,9 @@ Tableau and read-write role for the sink job"
 ```
 claude "write three GitHub Actions workflows: ci.yml that runs pytest, SQL linting,
 dbt compile, and terraform validate on every push to main; market_open.yml with
-cron for 9:20am ET Monday-Friday starting the Databricks cluster via Databricks CLI;
-and market_close.yml for 4:05pm ET terminating the cluster. Use GitHub Secrets."
+cron for 9:20am ET Monday-Friday starting the Databricks streaming job via the
+Databricks CLI (serverless — no cluster to boot); and market_close.yml for 4:05pm ET
+stopping the streaming job. Use GitHub Secrets."
 ```
 
 ### Phase 3 — Spark SQL transformations
@@ -1248,6 +1272,15 @@ DATA_QUALITY_LOG by day and layer"
 
 Reviewed all SQL logic independently before running.
 
+### Phase 4 — Great Expectations suite
+
+```
+claude "set up Great Expectations for data quality checks across three layers of a
+streaming pipeline. Bronze: non-null fields, price range, size positive. Silver: VWAP
+within day range, trade_count >= 5, z_score finite. Write the expectation suite and a
+runner that writes pass/fail results to a Snowflake table DATA_QUALITY_LOG."
+```
+
 ### Phase 5 — LangChain tool definitions
 
 ```
@@ -1258,15 +1291,6 @@ versus the others."
 ```
 
 Generated `ai_agent/tools.py`. **Rewrote all five tool descriptions manually.**
-
-### Phase 5 — Great Expectations suite
-
-```
-claude "set up Great Expectations for data quality checks across three layers of a
-streaming pipeline. Bronze: non-null fields, price range, size positive. Silver: VWAP
-within day range, trade_count >= 5, z_score finite. Write the expectation suite and a
-runner that writes pass/fail results to a Snowflake table DATA_QUALITY_LOG."
-```
 
 ### Phase 5 — MCP server
 
@@ -1289,7 +1313,7 @@ metadata: symbol, timestamp, z_score, window_size, is_anomaly, session_date,
 embedding_model_version. Use the Snowflake row ID as the Pinecone vector ID."
 ```
 
-### Phase 8 — Automated test loop
+### Phase 6 — Automated test loop
 
 ```
 claude "run all tests in /tests, identify any failures, patch the relevant source
