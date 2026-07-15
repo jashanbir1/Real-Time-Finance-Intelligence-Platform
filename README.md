@@ -1,16 +1,25 @@
 # Real-Time Financial Intelligence Platform
 
-A real-time streaming data platform that ingests live stock market data the moment trades happen, processes and analyzes it as it flows through a medallion lakehouse on Databricks, loads it into Snowflake as the central source of truth, transforms it into analytical marts with dbt, and makes it accessible through four intelligent interfaces — a Tableau visual dashboard, a conversational LangChain NL-SQL agent, a Pinecone-powered semantic search layer, and an MCP server that gives you direct access to your live pipeline data through Claude Desktop.
+A real-time streaming data platform that ingests live stock market data the moment trades happen, processes and analyzes it with Spark Structured Streaming running inside Databricks, lands it in a Delta Lake medallion lakehouse, syncs it into Snowflake as the central source of truth, transforms it into analytical marts with dbt, and makes it accessible through four intelligent interfaces — a Tableau visual dashboard, a conversational LangChain NL-SQL agent, a Pinecone-powered semantic search layer, and an MCP server that gives you direct access to your live pipeline data through Claude Desktop.
 
 Built using Claude Code as the primary AI-assisted development workflow, with Claude API embedded as two distinct live pipeline components.
+
+> **Architecture note.** This project runs on a fully free/low-cost cloud stack. Two design facts shape everything below and are worth stating up front:
+>
+> 1. **Kafka runs in the cloud (Confluent Cloud), not on your laptop.** Spark runs *inside Databricks*, and Databricks Free Edition is serverless — cloud compute cannot reach a Kafka broker sitting on `localhost`. So the message queue lives in Confluent Cloud where Databricks can consume from it. Only the lightweight Alpaca producer runs locally.
+> 2. **This is real-time stream processing with a micro-batch serving layer.** Ingestion → Kafka → Spark → Delta is genuinely real-time (trades processed the moment they happen). The copy from Delta into Snowflake is a *tunable* micro-batch: **60 seconds while demoing** (live-feeling dashboard) and **5 minutes when idle** (to minimize Snowflake credit burn). The real-time streaming core never changes — only how often the warehouse serving copy refreshes.
 
 ---
 
 ## Table of Contents
 
 - [What We're Solving](#what-were-solving)
+- [Data Source & Market Structure](#data-source--market-structure)
 - [Architecture Overview](#architecture-overview)
 - [Complete Stack](#complete-stack)
+- [Where Everything Runs](#where-everything-runs)
+- [Cost & Free-Tier Strategy](#cost--free-tier-strategy)
+- [Real-Time vs. Serving Freshness](#real-time-vs-serving-freshness)
 - [Project Structure](#project-structure)
 - [The Complete Data Flow](#the-complete-data-flow)
 - [Delta Lake Medallion Layers](#delta-lake-medallion-layers)
@@ -31,7 +40,6 @@ Built using Claude Code as the primary AI-assisted development workflow, with Cl
 - [Running the Platform](#running-the-platform)
 - [Testing](#testing)
 - [AI-Driven Development](#ai-driven-development)
-- [Phase 2 — Vector Database Extension](#phase-2--vector-database-extension)
 - [RAG Design Decisions](#rag-design-decisions)
 - [Resume Bullets](#resume-bullets)
 
@@ -47,22 +55,58 @@ This platform solves three specific gaps:
 
 **The accessibility gap.** Even with computed metrics, a business analyst still needs to know SQL and know the schema to ask questions. The LangChain NL-SQL agent eliminates this — anyone types a plain English question and gets back an answer with analyst-grade reasoning, no SQL knowledge required. The MCP server goes further — you as the builder can ask Claude Desktop questions about your live pipeline data directly, without switching tools.
 
-**The explanation gap.** When something unusual happens in the market, you get a flag but no explanation. The Claude anomaly narrator reads the statistical context and writes a plain English explanation of what happened and what it likely means — automatically, every minute, written back into the warehouse where Tableau surfaces it as a live text card.
+**The explanation gap.** When something unusual happens in the market, you get a flag but no explanation. The Claude anomaly narrator reads the statistical context and writes a plain English explanation of what happened and what it likely means — automatically, written back into the warehouse where Tableau surfaces it as a live text card.
+
+---
+
+## Data Source & Market Structure
+
+The platform streams live US equity trades from the **Alpaca WebSocket API (free tier)**. Understanding exactly what that free feed is — and isn't — is essential to reading every number in this project honestly.
+
+### The IEX slice
+
+US stocks don't trade in one place. A given stock trades across ~16 exchanges (NYSE, Nasdaq, IEX, Cboe, …) plus off-exchange venues. By law, every trade on every venue is reported to a consolidated feed called the **SIP** (Securities Information Processor) — the complete "tape" that Yahoo/Google prices come from.
+
+**Alpaca's free tier streams only the IEX direct feed** — the trades that executed on the IEX exchange, which is roughly **2–3% of total US volume**. Alpaca's paid tier (~$99/mo) provides the full SIP. This project deliberately uses the free IEX feed.
+
+What that means:
+
+| Property | Reality on the free IEX feed |
+|---|---|
+| Real-time? | **Yes** — genuine WebSocket push, trades arrive the instant they execute on IEX. Not delayed, not polled. |
+| Volume | **~2–3% of true volume.** Reported share volume is understated vs. Yahoo/Google. |
+| AAPL trade count | **~10,000–30,000 trades/day** (≈0.5–1.5 trades/sec average, bursty at open/close, sparse midday) |
+| All ~12 symbols combined | **~50,000–150,000 trades/day** into Kafka |
+| Live hours | **Weekdays 9:30am–4:00pm ET only.** After-hours is a trickle; midday is the slowest. Best "streaming click moment" is right at the 9:30am open. |
+
+**Why this is fine — and why anomaly detection still works.** The z-score compares each window's IEX-VWAP against the rolling mean of the *same* stock's IEX-VWAP. It's always IEX-to-IEX — internally consistent. Anomaly detection cares about deviation from a self-consistent baseline, not absolute market-wide correctness, so it behaves correctly on a 2–3% sample. VWAP is the volume-weighted average of *IEX* trades, so it tracks the shape of the real VWAP for liquid names but won't match absolute market figures.
+
+**The honest one-liner** (for a dashboard footnote or interview): *"The free tier streams the IEX feed, ~2–3% of consolidated volume; the pipeline is feed-agnostic and would ingest the full SIP unchanged with a paid key."*
+
+### Watchlist
+
+AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, NFLX, JPM, PYPL, COIN. Mega-caps (AAPL/NVDA/TSLA/AMD) fill windows comfortably; thinner names (PYPL, COIN) will occasionally produce windows with fewer than 5 trades midday — which is exactly what the silver-layer `trade_count >= 5` quality check exists to catch.
 
 ---
 
 ## Architecture Overview
 
 ```
-Alpaca WebSocket API
+[ LOCAL — your laptop ]
+Alpaca WebSocket API (free / IEX feed)
         │
         ▼
-Apache Kafka (local Docker)
+alpaca_producer.py  (validate · normalize · publish)
+        │
+        │  ═══════════ crosses into the cloud ═══════════
+        ▼
+[ CLOUD ]
+Confluent Cloud — Apache Kafka (managed)
 topic: market-ticks · partitioned by symbol
 dead letter: market-ticks-failed
         │
         ▼
-Spark Structured Streaming (local Docker)
+Databricks (serverless) — Spark Structured Streaming
 + Spark SQL transforms
 VWAP · volatility · z-score · anomaly detection
         │
@@ -72,7 +116,8 @@ Databricks — Delta Lake Medallion Lakehouse
   ├── Silver:  vwap_windows
   └── Gold:    market_summary
         │
-        ▼ Databricks Workflows (60s sink)
+        ▼ Databricks Workflows — micro-batch sink
+        │   (60s while demoing · 5min when idle)
 Snowflake — Central Source of Truth
   ├── MARKET_SUMMARY       ← gold layer
   ├── VWAP_WINDOWS         ← silver history
@@ -88,15 +133,18 @@ Snowflake — Analytical Marts
    ┌────┼────────────┬──────────────┐
    ▼    ▼            ▼              ▼
 Tableau  LangChain   Embedding     MCP Server
-         NL-SQL      Pipeline      (you + Claude
-         Agent       → Pinecone    Desktop)
-         (Streamlit)
+(extract NL-SQL      Pipeline      (you + Claude
+ or live) Agent      → Pinecone    Desktop)
+         (Streamlit) (OpenAI embed)
 
-Claude API: anomaly narrator + NL-SQL reasoning engine
-Terraform: all cloud infra as code
-GitHub Actions: CI · cluster open/close cron
+Claude API:  anomaly narrator + NL-SQL reasoning engine
+OpenAI API:  text-embedding-3-small (RAG vectors only)
+Terraform:   Snowflake infra as code (Databricks: see note)
+GitHub Actions: CI · equity market-hours cron
 Claude Code: scaffold · debug · test loop
 ```
+
+**Reading the diagram:** everything above the `═══` line runs on your laptop (just the small producer); everything below runs in the cloud. Spark lives *inside* Databricks, not locally — see [Where Everything Runs](#where-everything-runs).
 
 ---
 
@@ -104,25 +152,117 @@ Claude Code: scaffold · debug · test loop
 
 | Layer | Tool | Purpose | Cost |
 |---|---|---|---|
-| Data source | Alpaca WebSocket API | Live stock trade events | Free |
-| Message queue | Apache Kafka + Zookeeper | Durable event streaming | Free (Docker) |
-| Stream processor | Spark Structured Streaming | Real-time windowed aggregations | Free (Docker) |
+| Data source | Alpaca WebSocket API (free / IEX) | Live stock trade events | Free |
+| Message queue | **Confluent Cloud** (managed Kafka) | Durable event streaming, cloud-reachable by Databricks | Free tier |
+| Stream processor | Spark Structured Streaming (**inside Databricks, serverless**) | Real-time windowed aggregations | Free (Databricks Free Edition) |
 | Transformations | Spark SQL | VWAP, volatility, anomaly detection | Free |
-| Lakehouse | Databricks + Delta Lake | Medallion architecture, ACID transactions | Free (Community Edition) |
-| Orchestration | Databricks Workflows | Job scheduling, retries, cluster lifecycle | Free (built into Databricks) |
+| Lakehouse | Databricks **Free Edition** + Delta Lake | Medallion architecture, ACID transactions | Free (serverless, quota-limited) |
+| Orchestration | Databricks Workflows | Job scheduling, retries, dependencies | Free (built into Free Edition) |
 | Data quality | Great Expectations | Quality checks at every layer | Free |
-| Warehouse transforms | dbt | Analytical mart models in Snowflake | Free |
-| Data warehouse | Snowflake | Central source of truth, serving layer | ~$1/day active (free trial) |
-| IaC | Terraform | All cloud resources provisioned as code | Free |
-| CI/CD | GitHub Actions | Tests on push, cluster automation | Free |
-| Visual dashboard | Tableau Desktop | Live charts, anomaly feed, narration card | Free (student) |
+| Warehouse transforms | dbt (Core) | Analytical mart models in Snowflake | Free |
+| Data warehouse | Snowflake | Central source of truth, serving layer | $0 during trial; ~$3–6/day active if optimized |
+| AI reasoning | Claude API | Anomaly narration + NL-SQL reasoning engine | ~$5–15 total |
+| Embeddings | **OpenAI** `text-embedding-3-small` | RAG vectors for semantic search | ~$1 total |
+| IaC | Terraform | Snowflake provisioned as code (Databricks: see note) | Free |
+| CI/CD | GitHub Actions | Tests on push, equity market-hours automation | Free |
+| Visual dashboard | Tableau Desktop | Charts, anomaly feed, narration card | Free (student) |
 | Agent framework | LangChain | ReAct NL-SQL agent loop and tool orchestration | Free |
-| AI reasoning | Claude API | Anomaly narration + NL-SQL reasoning engine | ~$5 total |
 | Agent interface | Streamlit | Conversational chat UI | Free |
 | Vector database | Pinecone | Semantic search over anomaly narrations | Free tier |
 | AI context protocol | MCP Server | Exposes pipeline data to Claude Desktop | Free |
-| Containerization | Docker + Docker Compose | Local Kafka, Spark, Streamlit | Free forever |
 | Dev workflow | Claude Code | AI-assisted scaffolding, debugging, testing | Free |
+
+> **Why OpenAI for embeddings?** Anthropic does not offer an embeddings API. The RAG layer therefore uses OpenAI's `text-embedding-3-small` (1536-dim) for vectors, while Claude handles all *reasoning* (anomaly narration + the NL-SQL agent). Two different providers, two different jobs.
+>
+> **Docker's reduced role.** Because Kafka and Spark no longer run locally, Docker is optional — used only if you want to containerize the local producer or the Streamlit app. It is no longer core infrastructure.
+
+---
+
+## Where Everything Runs
+
+The single most important architectural fact: **Spark runs inside Databricks, not on your laptop, and Databricks Free Edition is serverless-only.** Serverless cloud compute cannot reach a Kafka broker on `localhost`, so Kafka moved to Confluent Cloud. Only the tiny producer stays local.
+
+| Component | Runs where | Why |
+|---|---|---|
+| Alpaca producer | **Local (laptop)** | A small Python WebSocket client; publishes to cloud Kafka. Cheap to keep local. |
+| Kafka | **Confluent Cloud** | Databricks serverless must be able to reach the broker over the internet — `localhost` is invisible to the cloud. |
+| Spark Structured Streaming | **Inside Databricks (serverless)** | Databricks *is* a managed Spark platform. Free Edition gives serverless compute; there is no custom cluster to `spark-submit` to from outside. |
+| Delta Lake (bronze/silver/gold) | **Inside Databricks** | Managed by the same serverless jobs that run Spark. |
+| Databricks Workflows | **Inside Databricks** | Orchestrates gold aggregation, the Snowflake sink, dbt, embeddings, and quality checks. |
+| Snowflake, dbt, Pinecone | **Cloud** | Serving + marts + vectors. |
+| LangChain agent, Streamlit, MCP server, Tableau | **Local** | These are clients that connect out to Snowflake/Pinecone. |
+
+### Databricks Free Edition — what it is and its limits
+
+Databricks **Community Edition was retired in 2025** and replaced by **Free Edition**, which is what this project targets. Unlike Community Edition, Free Edition **supports Jobs/Workflows and scheduled runs** — which is why the orchestration in this project is actually buildable for free. Key limits to design around:
+
+- **Serverless-only** — no custom clusters; Databricks manages compute. (This is *why* Kafka is in Confluent Cloud.)
+- **Per-account quotas** and a **max of 5 concurrent job tasks.** Exceed the compute quota and the workspace's compute is suspended for the rest of the day (in extreme cases, the month). Fine for a learning/demo project; just don't run it carelessly 24/7.
+- **No account-level console/APIs.** Workspace-level tokens for Jobs are expected to work; **Terraform support on Free Edition is unverified** — see [Infrastructure as Code](#infrastructure-as-code).
+
+---
+
+## Cost & Free-Tier Strategy
+
+Everything is free-tier or trial **except two pay-as-you-go AI keys** (Claude API and OpenAI), which need a small prepaid balance.
+
+### Cost to build (the 6-week project, trials active)
+
+| Service | Cost | Why |
+|---|---|---|
+| Alpaca, Confluent, Databricks, Pinecone, dbt, GE, LangChain, Streamlit, Tableau, Terraform, GitHub Actions | **$0** | Free tiers cover the entire build |
+| Snowflake | **$0** | $400 / 30-day trial — provisioned in Week 4, won't run out |
+| Claude API | **~$5–15** | Anomaly narrations + agent reasoning |
+| OpenAI (embeddings) | **~$1** | ~$0.02 per million tokens — negligible |
+| **Total out of pocket** | **≈ $6–16** | Essentially just the two AI keys |
+
+### Cost to keep it running after trials expire
+
+| Service | Monthly | Notes |
+|---|---|---|
+| Databricks Free Edition | **$0** | Stays free — quota-limited, not trial-limited |
+| Confluent Cloud | **~$0–5** | Free tier likely still covers this volume |
+| Snowflake | **~$30–90** | The only meaningful recurring cost; driven entirely by warehouse awake-hours |
+| Claude API | **~$5–20** | If the narrator keeps running |
+| Pinecone / OpenAI | **~$0–1** | Negligible |
+| **Total** | **≈ $35–115/mo** | Near **$0** if you only power it on to demo |
+
+### Minimizing Snowflake cost (the only real cost lever)
+
+Snowflake bills for **warehouse awake-time**; storage here is negligible. Billing is per-second **with a 60-second minimum each time a warehouse wakes**. The controls, all baked into `snowflake.tf`:
+
+1. **X-Small warehouse** (1 credit/hr) — never larger; this volume never needs it.
+2. **`AUTO_SUSPEND = 60` + `AUTO_RESUME = TRUE`** — sleep after 60s idle, wake automatically on the next query.
+3. **Micro-batch the sink** — write to Snowflake every **5 minutes when idle** (not every 60s), so the warehouse gets real idle gaps and actually suspends. Drop to 60s **only while demoing**.
+4. **Tableau extract, not live** — a live 60s-refresh connection keeps the warehouse permanently awake. Use a cached extract day-to-day; switch to live only during a demo.
+5. **Resource Monitor with a hard cap** — auto-suspends the warehouse at a credit ceiling so a runaway job can't produce a surprise bill.
+6. **Power down when idle** — suspended warehouse + tiny storage ≈ $0.
+
+| Mode | Warehouse awake | Credits/day | ~$/day |
+|---|---|---|---|
+| Naive (all every 60s, Tableau live) | ~continuous 6.5h | ~6.5 | ~$13–20 |
+| Optimized (5-min batch, extract, auto-suspend) | ~1–2h effective | ~1–2 | ~$3–6 |
+| Dev / demo-only (on when working) | minutes | fractional | ~$0 |
+
+---
+
+## Real-Time vs. Serving Freshness
+
+A precise statement of what "real-time" means here, because the two halves of the pipeline have different latency characteristics **by design**.
+
+**The streaming core is real-time.** `Alpaca → Confluent Kafka → Spark Structured Streaming → Delta` processes each trade the moment it happens. VWAP, volatility, z-score, and anomaly flags are computed continuously in streaming windows. This never changes.
+
+**The serving layer is a tunable micro-batch.** The copy from gold Delta into Snowflake — the last hop, where Tableau and the agent read from — runs on a cadence you set:
+
+| Sink cadence | Feels like | Snowflake cost | When to use |
+|---|---|---|---|
+| **60 seconds** | Live dashboard | Higher (warehouse never sleeps) | While demoing / interviewing |
+| **5 minutes** | Near-real-time | Much lower | Default background running |
+| On-demand | Batch | ~$0 | Development |
+
+The anomaly is *detected* in real time regardless; the cadence only controls how quickly that already-computed result appears in the warehouse. Same code, one config value — flip it up for demos, down to save credits.
+
+**Accurate description of the system:** *"real-time stream processing with a micro-batch serving layer and tunable warehouse freshness."* This is how most production "real-time" analytics platforms actually work — almost none write to the warehouse on every event.
 
 ---
 
@@ -131,15 +271,15 @@ Claude Code: scaffold · debug · test loop
 ```
 market-pulse/
 │
-├── docker-compose.yml
+├── docker-compose.yml                      # OPTIONAL — only if containerizing producer/Streamlit
 ├── requirements.txt
 ├── .env                                    # Never committed
 ├── .gitignore
 ├── README.md
 │
 ├── terraform/
-│   ├── databricks.tf                       # Cluster, workflows, Delta Lake paths
-│   ├── snowflake.tf                        # DB, schema, tables, warehouse, roles
+│   ├── snowflake.tf                        # DB, schema, tables, warehouse, roles, resource monitor
+│   ├── databricks.tf                       # Workflows + Delta paths (Free Edition Terraform support TBD)
 │   └── variables.tf
 │
 ├── .github/
@@ -148,14 +288,14 @@ market-pulse/
 │       ├── market_open.yml                 # Start Databricks cluster 9:20am ET weekdays
 │       └── market_close.yml                # Shut down cluster 4:05pm ET weekdays
 │
-├── producer/
-│   └── alpaca_producer.py                  # WebSocket, Kafka publisher, reconnect, dead letter
+├── producer/                               # RUNS LOCALLY
+│   └── alpaca_producer.py                  # WebSocket → validate → publish to Confluent Cloud, reconnect, dead letter
 │
-├── streaming/
-│   ├── stream_processor.py                 # Spark session, Kafka reader, Delta Lake writer
+├── streaming/                              # RUNS INSIDE DATABRICKS (serverless jobs/notebooks)
+│   ├── stream_processor.py                 # Spark session, Confluent Kafka reader, Delta Lake writer
 │   ├── transformations.sql                 # VWAP, volatility, z-score, anomaly flag
 │   ├── gold_aggregator.py                  # Delta Lake merge — silver → gold upsert
-│   └── snowflake_sink.py                   # 60s micro-batch — gold Delta Lake → Snowflake
+│   └── snowflake_sink.py                   # Micro-batch — gold Delta → Snowflake (60s demo / 5min idle)
 │
 ├── delta/
 │   └── schema.py                           # Initialize bronze, silver, gold Delta tables
@@ -182,7 +322,7 @@ market-pulse/
 │                                           # get_data_quality_summary, semantic_search
 │
 ├── vector/
-│   ├── embedding_pipeline.py               # NL summaries, chunking, metadata, Pinecone upsert
+│   ├── embedding_pipeline.py               # NL summaries → OpenAI embeddings → Pinecone upsert
 │   └── vector_tools.py                     # semantic_search LangChain tool definition
 │
 ├── mcp/
@@ -205,15 +345,15 @@ market-pulse/
 
 **9:15am ET — automated startup**
 
-GitHub Actions triggers `market_open.yml` via cron. The Databricks cluster starts automatically. You run `docker-compose up` — Kafka, Zookeeper, and Spark come up locally. The MCP server starts, connecting to Snowflake and making your pipeline data available in Claude Desktop.
+GitHub Actions triggers `market_open.yml` via cron. Because Databricks Free Edition is **serverless, there is no cluster to boot** — instead the workflow starts the **Databricks streaming job** (and the scheduled Workflows) for the session, and serverless compute spins up on demand. On your laptop you start the producer and the MCP server; the MCP server connects to Snowflake and makes your pipeline data available in Claude Desktop. (Kafka and Spark are already running in the cloud — no local `docker-compose` needed for them.)
 
 **9:20am ET — producer connects**
 
-Your Python producer opens a WebSocket connection to Alpaca and subscribes to trade events for 10-15 symbols: AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, NFLX, JPM, PYPL, COIN. The connection is persistent — Alpaca will push every trade event the moment it happens without you polling.
+Your local Python producer opens a WebSocket connection to Alpaca and subscribes to trade events for the watchlist: AAPL, NVDA, TSLA, MSFT, AMZN, META, GOOGL, AMD, NFLX, JPM, PYPL, COIN. The connection is persistent — Alpaca pushes every IEX trade event the moment it happens without polling.
 
 **9:30am ET — markets open, ticks start flowing**
 
-The moment NVDA trades anywhere in the US market, Alpaca pushes this to your producer instantly:
+The moment NVDA trades on IEX, Alpaca pushes this to your producer instantly (the free feed sees IEX executions — see [Data Source & Market Structure](#data-source--market-structure)):
 
 ```json
 {
@@ -226,11 +366,11 @@ The moment NVDA trades anywhere in the US market, Alpaca pushes this to your pro
 }
 ```
 
-The producer normalizes field names, validates the event — is price a positive finite number, is size a positive integer, is the symbol in your watchlist, is the timestamp within the last 30 seconds. Valid events get serialized to JSON and published to Kafka topic `market-ticks` on the NVDA partition. Invalid events go to `market-ticks-failed` and never enter the pipeline.
+The producer normalizes field names, validates the event — is price a positive finite number, is size a positive integer, is the symbol in your watchlist, is the timestamp within the last 30 seconds. Valid events get serialized to JSON and published to the **Confluent Cloud** Kafka topic `market-ticks` on the NVDA partition. Invalid events go to `market-ticks-failed` and never enter the pipeline.
 
-**Continuously — Spark processes the stream**
+**Continuously — Spark processes the stream (inside Databricks)**
 
-Spark Structured Streaming reads from `market-ticks` in micro-batches every few seconds. Your `transformations.sql` runs on every batch:
+Spark Structured Streaming, running as a **serverless job inside Databricks**, reads from the Confluent `market-ticks` topic in micro-batches every few seconds. Your `transformations.sql` runs on every batch:
 
 For each symbol, Spark groups ticks into one-minute tumbling windows with a ten-second watermark for late data. Within each window it computes VWAP as the sum of price times size divided by total size — weighting each price by how many shares traded at that price. It computes rolling standard deviation of individual trade prices within the window as a volatility measure. Across the last ten windows it computes rolling mean and rolling standard deviation of VWAP for each symbol. The z-score tells you how many standard deviations the current window's VWAP is from that rolling baseline. If the absolute z-score exceeds 2.0, the window is flagged as anomalous. The same computation runs over five-minute windows for a smoother signal.
 
@@ -238,13 +378,13 @@ Results flow into Delta Lake on Databricks in three layers. Raw ticks land in br
 
 Great Expectations runs quality checks at every layer. At bronze: schema enforcement — Delta Lake rejects any event that doesn't match the expected schema. At silver: VWAP sanity checks, minimum trade count per window, null value checks, z-score finite value check. All results write to `DATA_QUALITY_LOG` in Snowflake.
 
-**Every 60 seconds — Snowflake sink**
+**Every 5 minutes (idle) / 60 seconds (demo) — Snowflake sink**
 
-Databricks Workflows triggers `snowflake_sink.py`. It reads the gold `market_summary` Delta Lake table and upserts into Snowflake's `MARKET_SUMMARY` table — one row per symbol, always current. The silver history syncs to `VWAP_WINDOWS` on a slightly longer cadence for the full time-series record.
+Databricks Workflows triggers `snowflake_sink.py`. It reads the gold `market_summary` Delta Lake table and upserts into Snowflake's `MARKET_SUMMARY` table — one row per symbol, always current. The silver history syncs to `VWAP_WINDOWS`. This cadence is the **tunable serving-freshness dial** — 5 minutes by default so the Snowflake warehouse gets idle gaps and auto-suspends (cost control), dropped to 60 seconds while actively demoing (live-feeling dashboard). See [Real-Time vs. Serving Freshness](#real-time-vs-serving-freshness).
 
-**Every 60 seconds — anomaly narrator**
+**On the same cadence — anomaly narrator**
 
-Databricks Workflows triggers `anomaly_narrator.py`. It queries Snowflake for any symbol where `anomaly_count_1h > 0`. For each flagged symbol it pulls the VWAP trend, volume context, and z-score from `VWAP_WINDOWS`, builds a structured context payload, sends it to the Claude API, gets back a two-to-three sentence plain English narration, and writes it back to the `claude_narration` column in `MARKET_SUMMARY`. On the next Tableau refresh that narration appears as a live text card on the dashboard.
+Databricks Workflows triggers `anomaly_narrator.py`. It queries Snowflake for any symbol where `anomaly_count_1h > 0`. For each flagged symbol it pulls the VWAP trend, volume context, and z-score from `VWAP_WINDOWS`, builds a structured context payload, sends it to the Claude API, gets back a two-to-three sentence plain English narration, and writes it back to the `claude_narration` column in `MARKET_SUMMARY`. On the next Tableau refresh that narration appears as a text card on the dashboard.
 
 **On schedule — dbt runs**
 
@@ -260,11 +400,11 @@ After the Snowflake sink completes, Databricks Workflows triggers the dbt job. d
 
 **Every 5 minutes — embedding pipeline**
 
-`embedding_pipeline.py` checks which anomaly narrations and VWAP window summaries were written since the last run. It converts each to natural language text — narrations are already text, window summaries get converted to a sentence like "NVDA traded 450,000 shares at a VWAP of $891.42 in the 2:14pm window, 3.2 standard deviations above its recent baseline, flagged as anomalous." Each text chunk gets embedded using the embedding model and upserted into Pinecone with metadata: symbol, timestamp, z_score, window_size, is_anomaly, session_date.
+`embedding_pipeline.py` checks which anomaly narrations and VWAP window summaries were written since the last run. It converts each to natural language text — narrations are already text, window summaries get converted to a sentence like "NVDA traded 450,000 shares at a VWAP of $891.42 in the 2:14pm window, 3.2 standard deviations above its recent baseline, flagged as anomalous." Each text chunk gets embedded using **OpenAI's `text-embedding-3-small`** (Anthropic has no embeddings API) and upserted into Pinecone with metadata: symbol, timestamp, z_score, window_size, is_anomaly, session_date.
 
-**Live — Tableau dashboard**
+**Tableau dashboard**
 
-Tableau connects live to Snowflake with 60-second auto-refresh. It queries the dbt mart tables for summary views — no heavy aggregations at query time, dbt already computed everything. The anomaly event table reads from raw `VWAP_WINDOWS`. The Claude narration card reads from `MARKET_SUMMARY`. Four sheets: price and VWAP line chart, volume bar chart, anomaly event table, Claude narration card.
+Tableau connects to Snowflake. **Day-to-day it uses a cached extract** (zero warehouse load); **during a live demo you switch to a live connection with ~60-second refresh.** It queries the dbt mart tables for summary views — no heavy aggregations at query time, dbt already computed everything. The anomaly event table reads from raw `VWAP_WINDOWS`. The Claude narration card reads from `MARKET_SUMMARY`. Four sheets: price and VWAP line chart, volume bar chart, anomaly event table, Claude narration card.
 
 **On demand — LangChain agent**
 
@@ -276,7 +416,7 @@ Your MCP server is running and connected to Claude Desktop. You type naturally: 
 
 **4:05pm ET — automated shutdown**
 
-Markets close. GitHub Actions triggers `market_close.yml`. The Databricks cluster shuts down. Snowflake's warehouse auto-suspends after five minutes idle. `docker-compose down` stops local services. All data from the day persists in Snowflake and Databricks for historical querying.
+Markets close. GitHub Actions triggers `market_close.yml`, which **stops the Databricks streaming job** (serverless compute spins down when the job ends — there is no cluster to terminate) so it stops consuming your Free Edition compute quota. You stop the local producer. Snowflake's warehouse auto-suspends after 60 seconds idle. All data from the day persists in Snowflake and Databricks for historical querying.
 
 ---
 
@@ -339,7 +479,10 @@ One row per symbol, always reflecting the latest completed window. Updated by De
 
 **Database:** `MARKET_PULSE`
 **Schema:** `ANALYTICS`
-**Warehouse:** `MARKET_PULSE_WH` (X-Small, auto-suspend 5 minutes idle)
+**Warehouse:** `MARKET_PULSE_WH` — X-Small (1 credit/hr), `AUTO_SUSPEND = 60`, `AUTO_RESUME = TRUE`
+**Resource Monitor:** `market_pulse_monitor` — credit cap that notifies at 75% and **suspends the warehouse at 100%** so a runaway job can never produce a surprise bill
+
+All warehouse cost controls are provisioned in `snowflake.tf` — cost management as code, not an afterthought. See [Minimizing Snowflake cost](#minimizing-snowflake-cost-the-only-real-cost-lever).
 
 ### Raw tables (synced from Databricks)
 
@@ -483,6 +626,8 @@ WINDOW w AS (
 )
 ```
 
+> **Important streaming caveat.** Spark **Structured Streaming does not support ordered analytic window functions** (`... OVER (PARTITION BY symbol ORDER BY window_start ROWS BETWEEN 9 PRECEDING ...)`) directly on a streaming DataFrame. So this z-score step is **not** part of the streaming query. It runs as a **second, batch pass over the silver `vwap_windows` table** (a scheduled Databricks job): the streaming query produces the per-window VWAP rows, and the batch pass computes the rolling mean / std / z-score / `is_anomaly` across the last 10 windows per symbol. This two-stage design (real-time windowed VWAP → batch rolling statistics) is the correct pattern and is the crux of Week 3.
+
 ### Watermarking
 
 Ten-second watermark tells Spark how late a trade event can arrive before its window is finalized — accommodating network latency between exchanges and the producer.
@@ -516,43 +661,48 @@ All scheduled jobs managed by Databricks Workflows — the native job scheduler 
 ### Job dependency graph
 
 ```
-cluster_start (9:20am ET weekdays via GitHub Actions)
+streaming_job_start (9:20am ET weekdays via GitHub Actions)
+      │   (serverless — starts the job; no cluster to boot)
+      ▼
+stream_processor (continuous — Confluent Kafka → bronze/silver Delta)
       │
       ▼
-gold_aggregator (every 60s)
+zscore_batch + gold_aggregator (every 60s — rolling stats, silver → gold merge)
       │
       ▼
-snowflake_sink (every 60s, depends on gold_aggregator)
+snowflake_sink (5min idle / 60s demo, depends on gold_aggregator)
       │
-      ├──► anomaly_narrator (every 60s)
+      ├──► anomaly_narrator (same cadence as sink)
       │
       ├──► dbt_run (after sink, on schedule)
       │         └──► embedding_pipeline (every 5min, after dbt)
       │
       └──► quality_checks (every hour)
 
-cluster_stop (4:05pm ET weekdays via GitHub Actions)
+streaming_job_stop (4:05pm ET weekdays via GitHub Actions)
 ```
 
-All jobs configured with 2 automatic retries and email alert on final failure.
+All jobs configured with 2 automatic retries and email alert on final failure. Note the **z-score batch pass** as its own step — the rolling-statistics computation that cannot run inside the streaming query (see [Transformations](#transformations)). Free Edition allows a **max of 5 concurrent job tasks**, so schedules are staggered rather than all firing at once.
 
 ---
 
 ## Infrastructure as Code
 
-All cloud infrastructure defined in Terraform and version-controlled in `terraform/`.
+Cloud infrastructure defined in Terraform and version-controlled in `terraform/`.
 
-### `terraform/databricks.tf`
-- Databricks cluster (node type, Spark version, auto-termination 2hrs)
-- Delta Lake storage paths
-- Databricks Workflow job definitions and schedules
-- Job dependency configuration
-
-### `terraform/snowflake.tf`
+### `terraform/snowflake.tf` (primary — fully Terraform-managed)
 - Database `MARKET_PULSE` and schema `ANALYTICS`
-- Warehouse `MARKET_PULSE_WH` (X-Small, auto-suspend 5 min)
+- Warehouse `MARKET_PULSE_WH` (X-Small, `AUTO_SUSPEND = 60`, `AUTO_RESUME = TRUE`)
+- **Resource monitor** `market_pulse_monitor` (credit cap → notify at 75%, suspend at 100%)
 - All raw tables and mart table definitions
 - Read-only role for Tableau, read-write role for sink job
+
+### `terraform/databricks.tf` (best-effort — verify Free Edition support)
+- Databricks Workflow job definitions and schedules (streaming job, z-score batch, gold aggregator, sink, narrator, dbt, embeddings, quality checks)
+- Job dependency configuration
+- **No cluster block** — Free Edition is serverless; there is no custom cluster to define.
+
+> **Terraform on Databricks Free Edition is unverified.** The Databricks Terraform provider authenticates with a workspace token, but Free Edition disables account-level APIs and may restrict what the provider can manage. **Plan:** attempt Terraform for the Databricks jobs in Phase 1; if the provider is blocked on Free Edition, fall back to defining Workflows in the Databricks UI / CLI and keep Terraform authoritative for Snowflake only. This will be confirmed live before writing `databricks.tf`.
 
 ```bash
 terraform init
@@ -573,12 +723,12 @@ terraform apply    # Provision everything
 6. Run `terraform validate`
 
 ### `market_open.yml` — cron: `20 13 * * 1-5` (9:20am ET Mon-Fri)
-Uses Databricks CLI to start the cluster before market open. Triggered by GitHub's servers — no local machine needed.
+Uses the Databricks CLI/API to **start the streaming job** (and enable the scheduled Workflows) before market open. Serverless — there is no cluster to boot; the job starts and compute spins up on demand. Triggered by GitHub's servers — no local machine needed. Applies to the **equity** feed, which only trades during market hours.
 
 ### `market_close.yml` — cron: `05 21 * * 1-5` (4:05pm ET Mon-Fri)
-Uses Databricks CLI to terminate the cluster. Snowflake warehouse auto-suspends on its own after 5 minutes idle.
+Uses the Databricks CLI/API to **stop the streaming job** so it stops consuming Free Edition compute quota. Snowflake warehouse auto-suspends on its own after 60 seconds idle.
 
-All API keys stored in GitHub Secrets. Never in the codebase.
+All API keys (Alpaca, Anthropic, OpenAI, Snowflake, Confluent, Databricks, Pinecone) stored in GitHub Secrets. Never in the codebase.
 
 ---
 
@@ -586,7 +736,7 @@ All API keys stored in GitHub Secrets. Never in the codebase.
 
 ### Anomaly Narrator (`ai_agent/anomaly_narrator.py`)
 
-A live pipeline component running inside Databricks Workflows every 60 seconds. Not a dev tool — an embedded AI component.
+A live pipeline component running inside Databricks Workflows on the sink cadence (60s while demoing / 5min idle). Not a dev tool — an embedded AI component.
 
 **Loop:**
 1. Queries Snowflake `MARKET_SUMMARY` for symbols with `anomaly_count_1h > 0`
@@ -736,7 +886,8 @@ VWAP window summaries — raw numerical data converted to natural language befor
 ### Pinecone index
 
 - Index: `market-pulse-narrations`
-- Dimensions: 1536 (text-embedding-3-small)
+- Embedding model: **OpenAI `text-embedding-3-small`** (reasoning stays with Claude; only vectors come from OpenAI)
+- Dimensions: 1536
 - Metric: cosine similarity
 - Namespace by symbol for filtered retrieval
 
@@ -790,7 +941,7 @@ Connects live to Snowflake with 60-second auto-refresh. Four sheets:
 
 **Anomaly Event Table** — every `is_anomaly = TRUE` row from `VWAP_WINDOWS` in the last hour. Symbol, window time, z-score, VWAP deviation. Sorted by recency.
 
-**Claude Narration Card** — the `claude_narration` column from `MARKET_SUMMARY` as a live text feed per symbol. Updates every 60 seconds.
+**Claude Narration Card** — the `claude_narration` column from `MARKET_SUMMARY` as a text feed per symbol. Refreshes with the dashboard (live ~60s during a demo; on extract refresh otherwise).
 
 ---
 
@@ -802,19 +953,19 @@ Connects live to Snowflake with 60-second auto-refresh. Four sheets:
 
 | Day | Task |
 |---|---|
-| 1 | Install Docker Desktop, Claude Code. Set up Databricks Community Edition, Snowflake trial, Alpaca free account. Create GitHub repo. |
-| 2 | Write `terraform/databricks.tf`. `terraform plan`, understand output, `terraform apply`. Verify cluster in Databricks UI. |
-| 3 | Write `terraform/snowflake.tf`. Provision database, schema, warehouse, all tables, roles. Verify in Snowflake UI. |
-| 4 | Docker Compose with Kafka and Zookeeper. Get services running with health checks. Understand Kafka concepts: topics, partitions, offsets, consumer groups. |
-| 5 | GitHub Actions — ci.yml, market_open.yml, market_close.yml. Configure GitHub Secrets. |
-| 6 | Reading day — no coding. Study Kafka fundamentals, Spark Structured Streaming concepts, Delta Lake medallion architecture. |
+| 1 | Install Claude Code (Docker optional). Set up **Databricks Free Edition**, Snowflake trial, Alpaca free account, **Confluent Cloud** account. Create GitHub repo. |
+| 2 | Write `terraform/snowflake.tf` — DB, schema, warehouse (auto-suspend + resource monitor), tables, roles. `terraform plan`, understand output, `terraform apply`. Verify in Snowflake UI. |
+| 3 | Provision **Confluent Cloud** Kafka cluster + `market-ticks` / `market-ticks-failed` topics. Attempt `terraform/databricks.tf` for Workflows; if Free Edition blocks the provider, configure jobs via UI/CLI. Understand Kafka concepts: topics, partitions, offsets, consumer groups. |
+| 4 | Stand up the **Databricks Free Edition** workspace; confirm serverless compute and Jobs/Workflows are available. Connect a Databricks notebook to the Confluent cluster (test read). |
+| 5 | GitHub Actions — ci.yml, market_open.yml, market_close.yml (start/stop the Databricks streaming job). Configure GitHub Secrets. |
+| 6 | Reading day — no coding. Study Kafka fundamentals, Spark Structured Streaming concepts (incl. why ordered window functions don't work on streams), Delta Lake medallion architecture. |
 
 ### Week 2 — Data Ingestion & Kafka
 
 | Day | Task |
 |---|---|
 | 1 | Write `alpaca_producer.py` — WebSocket connection, subscribe to symbols. Print raw ticks to terminal first. |
-| 2 | Add Kafka publishing. Write a simple consumer that reads from `market-ticks` and prints events. Watch live ticks — this is the streaming click moment. |
+| 2 | Add publishing to **Confluent Cloud** Kafka. Write a simple consumer that reads from `market-ticks` and prints events. Watch live ticks (best at the 9:30am open) — this is the streaming click moment. |
 | 3 | Add reconnection logic, dead letter routing, field validation. Write `test_producer.py`. |
 | 4 | Run the producer for a full hour. Study the data — volume, price ranges, tick frequency per symbol. |
 | 5 | Reading day — Spark Structured Streaming documentation. Batch vs streaming DataFrames, watermarks, checkpointing. |
@@ -822,12 +973,14 @@ Connects live to Snowflake with 60-second auto-refresh. Four sheets:
 
 ### Week 3 — Spark Structured Streaming + Delta Lake (hardest week)
 
+All Spark here runs **inside Databricks** (serverless), reading from Confluent Cloud — not on your laptop.
+
 | Day | Task |
 |---|---|
-| 1 | Write `stream_processor.py`. Read from Kafka → write raw events to bronze. Verify bronze table in Databricks UI. |
-| 2 | Write VWAP formula in `transformations.sql` for 1-minute window only. Verify with unit tests before adding anything else. |
-| 3 | Add 5-minute window, rolling std dev, z-score calculation. Understand every line. |
-| 4 | Add `is_anomaly` flag, watermarking, wire into silver table. Verify computed values. |
+| 1 | Write `stream_processor.py` as a Databricks job. Read from Confluent Kafka → write raw events to bronze. Verify bronze table in Databricks UI. |
+| 2 | Write VWAP formula in `transformations.sql` for 1-minute window only (streaming windowed aggregation). Verify with unit tests before adding anything else. |
+| 3 | Add 5-minute window. Then write the **z-score batch pass** as a separate job over silver (rolling mean/std over last 10 windows) — because streaming can't do ordered window functions. Understand every line. |
+| 4 | Add `is_anomaly` flag, watermarking on the streaming side, wire into silver table. Verify computed values. |
 | 5 | Write `gold_aggregator.py`. Delta Lake merge upsert silver → gold. Understand why merge instead of append. |
 | 6 | Buffer and debugging. Stabilize full bronze → silver → gold flow running for several continuous hours. |
 
@@ -838,7 +991,7 @@ Connects live to Snowflake with 60-second auto-refresh. Four sheets:
 | 1 | Write `snowflake_sink.py`. Read gold Delta Lake → upsert Snowflake. Verify live row updates in Snowflake UI. |
 | 2 | Set up dbt project. Write staging models and first mart — `mart_daily_performance`. Run `dbt run`, verify output in Snowflake. |
 | 3 | Write remaining dbt marts — weekly trends, symbol correlations, quality scorecard. |
-| 4 | Configure Databricks Workflows — all job definitions, schedules, dependency graph, cluster lifecycle. |
+| 4 | Configure Databricks Workflows — all job definitions, schedules, dependency graph, serverless job start/stop (no cluster lifecycle on Free Edition). |
 | 5 | Great Expectations suite across all three layers. Wire results to `DATA_QUALITY_LOG`. |
 | 6 | Buffer. Run full pipeline for a complete market session. Fix anything flaky. |
 
@@ -870,14 +1023,17 @@ Connects live to Snowflake with 60-second auto-refresh. Four sheets:
 
 ### Prerequisites
 
-- Docker Desktop
 - Python 3.11+
+- Docker Desktop — *optional*, only if containerizing the local producer/Streamlit
 - Terraform CLI → [terraform.io](https://www.terraform.io/downloads)
 - Node.js (for Claude Code: `npm install -g @anthropic/claude-code`)
 - Free Alpaca account → [alpaca.markets](https://alpaca.markets)
-- Databricks Community Edition → [community.cloud.databricks.com](https://community.cloud.databricks.com)
+- **Confluent Cloud account** (managed Kafka, free tier) → [confluent.io](https://www.confluent.io/confluent-cloud/)
+- **Databricks Free Edition** (replaces the retired Community Edition) → [databricks.com/learn/free-edition](https://www.databricks.com/learn/free-edition)
 - Snowflake free trial → [snowflake.com/free-trial](https://www.snowflake.com/free-trial)
 - Pinecone free account → [pinecone.io](https://www.pinecone.io)
+- **Anthropic API key** (small prepaid balance) → [console.anthropic.com](https://console.anthropic.com)
+- **OpenAI API key** (embeddings only, small prepaid balance) → [platform.openai.com](https://platform.openai.com)
 - Tableau Desktop (free with `.edu` email) → [tableau.com/academic](https://www.tableau.com/academic/students)
 - Claude Desktop → [claude.ai/download](https://claude.ai/download)
 
@@ -890,12 +1046,15 @@ Create `.env` in project root — **never commit this file**:
 ALPACA_API_KEY=your_alpaca_key
 ALPACA_API_SECRET=your_alpaca_secret
 
-# Anthropic
+# Anthropic (reasoning: narrator + agent)
 ANTHROPIC_API_KEY=your_claude_api_key
 
-# Databricks
-DATABRICKS_HOST=https://community.cloud.databricks.com
-DATABRICKS_TOKEN=your_databricks_token
+# OpenAI (embeddings only)
+OPENAI_API_KEY=your_openai_key
+
+# Databricks (Free Edition)
+DATABRICKS_HOST=https://your-workspace.cloud.databricks.com
+DATABRICKS_TOKEN=your_databricks_workspace_token
 
 # Snowflake
 SNOWFLAKE_ACCOUNT=your_account_identifier
@@ -909,8 +1068,12 @@ SNOWFLAKE_WAREHOUSE=MARKET_PULSE_WH
 PINECONE_API_KEY=your_pinecone_key
 PINECONE_INDEX_NAME=market-pulse-narrations
 
-# Kafka (local Docker)
-KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+# Confluent Cloud (managed Kafka) — reachable by both the local producer and Databricks
+KAFKA_BOOTSTRAP_SERVERS=your-cluster.region.provider.confluent.cloud:9092
+KAFKA_API_KEY=your_confluent_api_key
+KAFKA_API_SECRET=your_confluent_api_secret
+KAFKA_SECURITY_PROTOCOL=SASL_SSL
+KAFKA_SASL_MECHANISM=PLAIN
 ```
 
 ### Provision Infrastructure
@@ -956,47 +1119,43 @@ Add to Claude Desktop's MCP config:
 
 ## Running the Platform
 
+Kafka (Confluent Cloud) and Spark (inside Databricks) run in the cloud — you do **not** start them locally. Locally you only run the producer, the MCP server, and the Streamlit app.
+
 ### Daily startup
 
 ```bash
-# 1. Start local infrastructure
-docker-compose up -d
+# 1. (First run only) Initialize Delta Lake tables — runs as a Databricks job
+#    Triggered once via the Databricks CLI, not from your laptop's Spark.
 
-# 2. Verify healthy
-docker-compose ps
+# 2. Start the Databricks streaming job + scheduled Workflows
+#    Automated by market_open.yml (9:20am ET), or manually:
+databricks jobs run-now --job-id <stream_processor_job_id>
 
-# 3. Initialize Delta Lake tables (first run only)
-python delta/schema.py
-
-# 4. Start Alpaca producer
+# 3. Start the local Alpaca producer (publishes to Confluent Cloud)
 python producer/alpaca_producer.py
 
-# 5. Start Spark stream processor
-spark-submit \
-  --packages io.delta:delta-core_2.12:2.4.0,\
-org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.0 \
-  streaming/stream_processor.py
-
-# 6. Start MCP server
+# 4. Start MCP server (for Claude Desktop)
 python mcp/market_pulse_server.py
 
-# 7. Start Streamlit agent chat interface
+# 5. Start Streamlit agent chat interface
 streamlit run dashboard/chat_app.py
 ```
 
-Databricks Workflows handles everything else: gold aggregator, Snowflake sink, anomaly narrator, dbt runs, embedding pipeline, quality checks, and cluster lifecycle.
+Databricks Workflows handles everything in the cloud: the stream processor, z-score batch pass, gold aggregator, Snowflake sink, anomaly narrator, dbt runs, embedding pipeline, and quality checks.
 
 ### Daily shutdown
 
 ```bash
-docker-compose down
-# Databricks cluster auto-terminates at 4:05pm ET via GitHub Actions
-# Snowflake warehouse auto-suspends after 5 minutes idle
+# Stop the local producer (Ctrl-C)
+# Databricks streaming job stops at 4:05pm ET via market_close.yml (frees compute quota)
+# Snowflake warehouse auto-suspends after 60 seconds idle
 ```
 
 ### Connect Tableau
 
-Tableau Desktop → Connect → Snowflake → authenticate → select `MARKET_PULSE` database → `ANALYTICS` schema → Live connection → 60-second refresh.
+Tableau Desktop → Connect → Snowflake → authenticate → select `MARKET_PULSE` database → `ANALYTICS` schema.
+- **Day-to-day:** create an **Extract** (cached — zero warehouse cost).
+- **During a live demo:** switch to a **Live** connection with ~60-second refresh, then switch back.
 
 ---
 
@@ -1024,30 +1183,34 @@ This project was built using Claude Code as the primary AI-assisted development 
 ### Phase 0 — Project scaffolding
 
 ```
-claude "scaffold a real-time market data pipeline called market-pulse with Kafka,
-Zookeeper, Spark Structured Streaming, Delta Lake on Databricks, a Snowflake serving
-layer, dbt for analytical marts, a LangChain NL-SQL agent, a Pinecone vector database,
-and an MCP server. Create the full directory structure, docker-compose.yml with health
-checks, terraform/ directory with placeholder .tf files, .github/workflows/ directory,
-dbt/ project structure, vector/ and mcp/ directories, and empty placeholder Python
-files for each component."
+claude "scaffold a real-time market data pipeline called market-pulse. Producer runs
+locally publishing to Confluent Cloud (managed Kafka); Spark Structured Streaming runs
+inside Databricks Free Edition (serverless) writing a Delta Lake medallion lakehouse;
+Snowflake is the serving layer; dbt builds analytical marts; plus a LangChain NL-SQL
+agent, a Pinecone vector database (OpenAI embeddings), and an MCP server. Create the
+full directory structure, an optional docker-compose.yml for the local producer/Streamlit,
+terraform/ with placeholder .tf files, .github/workflows/, dbt/ project structure,
+vector/ and mcp/ directories, and empty placeholder Python files for each component."
 ```
 
 ### Phase 1 — Terraform HCL
 
 ```
-claude "write Terraform HCL for databricks.tf that defines a Databricks cluster
-with auto-termination after 120 minutes, Spark 3.4.0, and Databricks Workflows
-with jobs for: gold_aggregator, snowflake_sink, anomaly_narrator, dbt_run,
-embedding_pipeline, and quality_checks — each with appropriate schedules and
-dependency ordering"
+claude "write Terraform HCL for databricks.tf targeting Databricks Free Edition
+(serverless — no cluster block). Define Databricks Workflows jobs for: stream_processor,
+zscore_batch, gold_aggregator, snowflake_sink, anomaly_narrator, dbt_run,
+embedding_pipeline, and quality_checks — each with appropriate schedules and dependency
+ordering, staggered to stay within the 5-concurrent-task limit. If the Terraform provider
+cannot manage jobs on Free Edition, output the equivalent Databricks CLI/UI job definitions."
 ```
 
 ```
 claude "write Terraform HCL for snowflake.tf that defines database MARKET_PULSE,
-schema ANALYTICS, X-Small warehouse with auto-suspend after 5 minutes, raw tables
-MARKET_SUMMARY and VWAP_WINDOWS and DATA_QUALITY_LOG, and placeholder mart tables
-for dbt output — with read-only role for Tableau and read-write role for the sink job"
+schema ANALYTICS, X-Small warehouse with AUTO_SUSPEND=60 and AUTO_RESUME=TRUE, a
+resource monitor market_pulse_monitor (credit cap, notify at 75%, suspend at 100%,
+attached to the warehouse), raw tables MARKET_SUMMARY and VWAP_WINDOWS and
+DATA_QUALITY_LOG, and placeholder mart tables for dbt output — with read-only role for
+Tableau and read-write role for the sink job"
 ```
 
 ### Phase 1 — GitHub Actions workflows
@@ -1062,14 +1225,16 @@ and market_close.yml for 4:05pm ET terminating the cluster. Use GitHub Secrets."
 ### Phase 3 — Spark SQL transformations
 
 ```
-claude "write Spark SQL that reads from a Kafka stream of stock trade events with
-fields symbol, price, size, timestamp. Compute VWAP over 1-minute and 5-minute
-tumbling windows with a 10-second watermark. Add a boolean is_anomaly flag when
-price deviates more than 2 standard deviations from a 10-window rolling mean.
-Handle the zero-standard-deviation edge case with NULLIF."
+claude "write Spark SQL for a Databricks job that reads from a Confluent Cloud Kafka
+stream of stock trade events with fields symbol, price, size, timestamp. Compute VWAP
+over 1-minute and 5-minute tumbling windows with a 10-second watermark (streaming).
+Then, as a SEPARATE batch pass over the silver vwap_windows table, compute a 10-window
+rolling mean and std of VWAP and a boolean is_anomaly flag when the z-score exceeds 2
+standard deviations — because Structured Streaming does not support ordered analytic
+window functions. Handle the zero-standard-deviation edge case with NULLIF."
 ```
 
-Generated initial `transformations.sql`. Validated VWAP formula manually. Refined watermark value independently.
+Generated initial `transformations.sql`. Validated VWAP formula manually. Refined watermark value independently. **Split the z-score into a batch pass** after confirming streaming cannot run ordered `OVER` windows.
 
 ### Phase 4 — dbt models
 
@@ -1173,9 +1338,9 @@ Initial anomaly narrator prompts returning generic narrations like "an unusual e
 
 ## Resume Bullets
 
-> Built a real-time financial intelligence platform ingesting live market data via Alpaca WebSocket into Apache Kafka, processing tick-level trade events through Spark Structured Streaming with Spark SQL to compute VWAP, rolling volatility, and z-score anomaly detection across 1-minute and 5-minute tumbling windows.
+> Built a real-time financial intelligence platform ingesting live market data via Alpaca WebSocket into Confluent Cloud (managed Apache Kafka), processing tick-level trade events through Spark Structured Streaming on Databricks with Spark SQL to compute VWAP, rolling volatility, and z-score anomaly detection across 1-minute and 5-minute tumbling windows.
 
-> Architected a Delta Lake medallion lakehouse on Databricks with bronze, silver, and gold layers implementing ACID transactions and schema enforcement, syncing aggregated gold state to Snowflake every 60 seconds as the central serving layer — all cloud resources provisioned and version-controlled via Terraform with Databricks Workflows orchestrating all job dependencies and cluster lifecycle.
+> Architected a Delta Lake medallion lakehouse on Databricks (serverless) with bronze, silver, and gold layers implementing ACID transactions and schema enforcement, syncing aggregated gold state into Snowflake on a tunable micro-batch (60s–5min) serving layer — with Snowflake cost controlled via aggressive auto-suspend and a credit-capped resource monitor, Snowflake infrastructure version-controlled via Terraform, and Databricks Workflows orchestrating all job dependencies.
 
 > Built dbt analytical mart models on Snowflake — daily performance, weekly anomaly trends, symbol VWAP correlations, and data quality scorecards — pre-computing heavy aggregations to reduce query complexity for downstream Tableau dashboards and the LangChain agent.
 
@@ -1183,7 +1348,7 @@ Initial anomaly narrator prompts returning generic narrations like "an unusual e
 
 > Built an end-to-end RAG pipeline embedding Claude anomaly narrations and VWAP window summaries into Pinecone with deliberate chunking strategy, metadata tagging for filtered retrieval, and incremental upsert tracking — enabling semantic search over historical market events as a hybrid retrieval layer alongside SQL.
 
-> Built an MCP server exposing live Snowflake market data through Anthropic's Model Context Protocol, enabling direct natural language access to real-time pipeline data through Claude Desktop — and embedded Claude API as a live pipeline component generating real-time anomaly narrations written back to Snowflake every 60 seconds.
+> Built an MCP server exposing live Snowflake market data through Anthropic's Model Context Protocol, enabling direct natural language access to real-time pipeline data through Claude Desktop — and embedded Claude API as a live pipeline component generating anomaly narrations written back to Snowflake on each micro-batch cycle.
 
 > Implemented end-to-end data quality validation using Great Expectations across all three medallion layers with dead letter routing at ingestion, schema enforcement at bronze, and computed value sanity checks at silver — results written to a queryable Snowflake quality log surfaced in Tableau and accessible to the LangChain agent.
 
